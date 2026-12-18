@@ -37,6 +37,9 @@
   .menu-button, .guide-dialog button { padding: 7px 14px; color: #fff4fa; background: #392844; box-shadow: none; }
   .guide-dialog { width: min(530px, calc(100% - 28px)); max-height: min(85dvh, 720px); padding: 0; border: 1px solid #80577d; border-radius: 18px; background: #1c152b; }
   .guide-dialog::backdrop { background: #100d21c9; }
+  .guide-dialog:not([open]) { display: none; }
+  .guide-backdrop { position: fixed; inset: 0; display: grid; place-items: center; background: #100d21c9; }
+  .guide-backdrop .guide-dialog[open] { display: block; position: static; margin: 0; max-height: min(85vh, 720px); overflow: auto; }
   .guide-dialog form { margin: 0; }
   .guide-header { position: sticky; top: 0; display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 12px 16px; background: #1c152b; border-bottom: 1px solid #483653; z-index: 1; }
   .guide-header h2 { margin: 0; font-size: 1.2rem; }
@@ -105,6 +108,8 @@ const heartIcons = Array.from({ length: maxHearts }, () => {
 hearts.replaceChildren(...heartIcons);
 const ruskaSize = .85;
 const gameplayPace = 1.2;
+const simulationHz = 60;
+const maxCatchUpSeconds = .5;
 const hitCooldown = .45;
 const impactDuration = .27;
 const flameStart = 2.3;
@@ -170,6 +175,7 @@ const balance = readBalance();
 let w, h, x, y, scale, density, room;
 let state = 'menu', lives = maxHearts, score = 0, best = readBest();
 let playTime = 0, spawnIn = 0, ending = 0, clock = 0, hitEffect = 0;
+let playTicks = 0, pendingTicks = 0;
 let displayedSecond = -1;
 let impact;
 let introducedCurved = false;
@@ -380,7 +386,7 @@ function resize() {
     }
     sparks = [];
   }
-  if (bugDialog.open) {
+  if (bugDialog.hasAttribute('open')) {
     document.querySelector('#bug-guide').replaceChildren();
     renderBugGuide();
   }
@@ -403,10 +409,25 @@ function line(points, color, size) {
   ctx.stroke();
 }
 
+function roundedPath(path, left, top, width, height, radius) {
+  if (typeof path.roundRect === 'function') {
+    path.roundRect(left, top, width, height, radius);
+    return;
+  }
+  const right = left + width, bottom = top + height;
+  const r = Math.min(radius, width / 2, height / 2);
+  path.moveTo(left + r, top);
+  path.arcTo(right, top, right, bottom, r);
+  path.arcTo(right, bottom, left, bottom, r);
+  path.arcTo(left, bottom, left, top, r);
+  path.arcTo(left, top, right, top, r);
+  path.closePath();
+}
+
 function rounded(cx, cy, width, height, radius, color) {
   ctx.fillStyle = color;
   ctx.beginPath();
-  ctx.roundRect(cx, cy, width, height, radius);
+  roundedPath(ctx, cx, cy, width, height, radius);
   ctx.fill();
 }
 
@@ -419,8 +440,8 @@ const shirt = '#292a39';
 const shorts = '#586148';
 
 const shapePaths = new Map();
-const phoneDisplay = new Path2D();
-phoneDisplay.roundRect(-6.8, -12.1, 13.1, 24, 2.1);
+const phoneDisplay = typeof Path2D === 'function' ? new Path2D() : null;
+if (phoneDisplay) roundedPath(phoneDisplay, -6.8, -12.1, 13.1, 24, 2.1);
 
 function shape(outline, color, border = ink, width = 1.4) {
   let path = outline;
@@ -663,6 +684,8 @@ function start() {
   score = 0;
   lives = maxHearts;
   playTime = 0;
+  playTicks = pendingTicks = 0;
+  last = null;
   spawnIn = .55;
   introducedCurved = false;
   nextQueen = balance.queenStart;
@@ -923,8 +946,17 @@ function moveBug(bug, dt, difficulty) {
   bug.y += Math.sin(bug.angle) * speed * dt;
 }
 
-function play(dt, elapsed = dt) {
-  playTime += elapsed;
+function advancePlay(elapsed) {
+  // Keep fractional ticks across frames, but never replay a long stall in full.
+  pendingTicks += Math.min(elapsed, maxCatchUpSeconds) * simulationHz;
+  const steps = Math.floor(pendingTicks + 1e-9);
+  pendingTicks -= steps;
+  for (let i = 0; i < steps && state === 'play'; i++) play();
+}
+
+function play() {
+  const dt = 1 / simulationHz;
+  playTime = ++playTicks / simulationHz;
   updateTimer();
   const pacedStep = dt * gameplayPace;
   spawnIn -= pacedStep;
@@ -937,7 +969,7 @@ function play(dt, elapsed = dt) {
   const characterScale = scale * ruskaSize;
   for (let i = bugs.length - 1; i >= 0; i--) {
     const bug = bugs[i];
-    if (bug.sizeClass === 'elephant' && playTime - bug.lastHit > .45) bug.hits = Math.min(bug.maxHits, bug.hits + 3 * elapsed);
+    if (bug.sizeClass === 'elephant' && playTime - bug.lastHit > .45) bug.hits = Math.min(bug.maxHits, bug.hits + 3 * dt);
     moveBug(bug, pacedStep * (playTime < slowUntil ? .5 : 1), difficulty);
     if (!insideField(bug, -42 * scale)) {
       if (bug.sizeClass === 'queen' || bug.sizeClass === 'elephant') {
@@ -1120,13 +1152,13 @@ function renderBugGuide() {
       if (sizePreview) {
         // Center every size inside its own canvas and reserve space for the crown and trunk.
         const bounds = sizeClass === 'queen'
-          ? { left: -16, right: 19, top: -27, bottom: 18 }
-          : { left: -16, right: 19, top: -16, bottom: 19 };
+          ? { left: -16, right: 19, top: -26, bottom: 16, paddingY: 1 }
+          : { left: -16, right: 19, top: -16, bottom: 19, paddingY: 6 };
         const bugScale = bugSize(bug);
         const illustrationScale = Math.min(
           2.2,
           (previewSize.width - 12) / ((bounds.right - bounds.left) * bugScale),
-          (previewSize.height - 12) / ((bounds.bottom - bounds.top) * bugScale)
+          (previewSize.height - 2 * bounds.paddingY) / ((bounds.bottom - bounds.top) * bugScale)
         );
         const zoom = 2 * illustrationScale / scale;
         target.setTransform(
@@ -1274,7 +1306,7 @@ function frame(now) {
   const dt = Math.min(elapsed, .05);
   last = now;
   clock += dt;
-  if (state === 'play' && !document.hidden) play(dt, elapsed);
+  if (state === 'play' && !document.hidden) advancePlay(elapsed);
   else if (state === 'ending') finish(dt);
   updateMusic();
   let activeSparks = 0;
@@ -1290,7 +1322,39 @@ function frame(now) {
   requestAnimationFrame(frame);
 }
 
-button.addEventListener('click', start);
+function setupBugGuide() {
+  const opener = document.querySelector('#open-bugs');
+  if (typeof bugDialog.showModal === 'function') {
+    opener.addEventListener('click', () => { renderBugGuide(); bugDialog.showModal(); });
+    return;
+  }
+
+  const backdrop = document.createElement('div');
+  backdrop.className = 'guide-backdrop';
+  backdrop.hidden = true;
+  document.body.append(backdrop);
+  backdrop.append(bugDialog);
+  bugDialog.setAttribute('role', 'dialog');
+  bugDialog.setAttribute('aria-modal', 'true');
+  opener.addEventListener('click', () => {
+    renderBugGuide();
+    backdrop.hidden = false;
+    bugDialog.setAttribute('open', '');
+    bugDialog.querySelector('button').focus();
+  });
+  function closeGuide(event) {
+    event.preventDefault();
+    bugDialog.removeAttribute('open');
+    backdrop.hidden = true;
+    opener.focus();
+  }
+  bugDialog.querySelector('form').addEventListener('submit', closeGuide);
+  bugDialog.addEventListener('keydown', event => {
+    if (event.key === 'Escape') closeGuide(event);
+    if (event.key === 'Tab') event.preventDefault(); // Only the close button is focusable.
+  });
+}
+
 soundButton.addEventListener('click', () => {
   soundEnabled = !soundEnabled;
   setSoundLabel();
@@ -1299,16 +1363,23 @@ soundButton.addEventListener('click', () => {
   if (audioOutput) audioOutput.gain.setTargetAtTime(soundEnabled ? .55 : .0001, audio.currentTime, .025);
 });
 setSoundLabel();
-document.querySelector('#open-bugs').addEventListener('click', () => { renderBugGuide(); bugDialog.showModal(); });
-canvas.addEventListener('pointerdown', touch);
-window.addEventListener('resize', resize);
 document.addEventListener('visibilitychange', () => {
   last = null;
   if (document.hidden) navigator.vibrate?.(0);
   if (audioOutput) audioOutput.gain.setTargetAtTime(soundEnabled && !document.hidden ? .55 : .0001, audio.currentTime, .025);
 });
-resize();
-requestAnimationFrame(frame);
+if (ctx && phoneDisplay && typeof ctx.ellipse === 'function') {
+  button.addEventListener('click', start);
+  setupBugGuide();
+  canvas.addEventListener('pointerdown', touch);
+  window.addEventListener('resize', resize);
+  resize();
+  requestAnimationFrame(frame);
+} else {
+  summary.textContent = 'Для гри потрібен браузер із підтримкою Canvas 2D та Path2D.';
+  button.hidden = true;
+  document.querySelector('.menu-options').hidden = true;
+}
 </script>
 <script>
 if (navigator.serviceWorker && window.isSecureContext) {

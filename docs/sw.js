@@ -26,6 +26,16 @@ self.addEventListener('activate', event => {
   })());
 });
 
+async function cacheResponse(key, response) {
+  try {
+    const copy = response.clone();
+    const cache = await caches.open(cacheName);
+    await cache.put(key, copy);
+  } catch {
+    // A cache failure must not replace a successful network response.
+  }
+}
+
 self.addEventListener('fetch', event => {
   const request = event.request;
   if (request.method !== 'GET') return;
@@ -37,16 +47,20 @@ self.addEventListener('fetch', event => {
   if (!entry && !assets.includes(url.href)) return;
 
   event.respondWith((async () => {
-    const cache = await caches.open(cacheName);
+    const key = entry ? home : request;
+    let response;
     try {
-      const response = await fetch(request, { cache: 'no-cache' });
-      if (response.ok && !response.redirected) {
-        await cache.put(entry ? home : request, response.clone());
-      }
-      if (response.status < 500) return response;
-      return (await cache.match(entry ? home : request)) || response;
+      response = await fetch(request, { cache: 'no-cache' });
     } catch {
-      return (await cache.match(entry ? home : request)) || Response.error();
+      response = Response.error();
+    }
+    if (response.ok && !response.redirected) event.waitUntil(cacheResponse(key, response));
+    if (response.status > 0 && response.status < 500) return response;
+    try {
+      const cache = await caches.open(cacheName);
+      return (await cache.match(key)) || response;
+    } catch {
+      return response;
     }
   })());
 });
