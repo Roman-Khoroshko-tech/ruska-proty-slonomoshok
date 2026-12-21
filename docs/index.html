@@ -23,7 +23,8 @@
   #home svg { pointer-events: none; }
   #home:hover, #home:focus-visible { color: #fff4fa; }
   #home:disabled { visibility: hidden; }
-  #home circle { stroke: #bffaff; stroke-linecap: butt; stroke-dasharray: 100; stroke-dashoffset: 100; }
+  .pause-card { display: grid; gap: 14px; width: min(320px, calc(100% - 28px)); max-height: 95vh; overflow: auto; padding: 22px; border: 1px solid #80577d; border-radius: 18px; background: #1c152b; text-align: center; }
+  .pause-card h2 { margin: 0 0 4px; color: #fff1f7; }
   .hearts { display: flex; align-items: center; gap: 4px; color: #ff7d98; flex: none; }
   .heart { display: block; flex: none; width: 1.55rem; height: 1.55rem; fill: currentColor; }
   .heart.empty { fill: none; stroke: #796785; stroke-width: 2; stroke-linejoin: round; }
@@ -68,10 +69,9 @@
   <canvas aria-label="Ігрове поле. Торкайся слономошок, поки вони летять до Русі."></canvas>
   <div class="hud" hidden>
     <div class="health">
-      <button id="home" type="button" aria-label="Утримуйте 1 секунду, щоб повернутися в меню" title="Утримуйте 1 секунду, щоб повернутися в меню">
+      <button id="home" type="button" aria-label="Пауза" title="Пауза" aria-haspopup="dialog" aria-controls="pause">
         <svg width="38" height="38" viewBox="0 0 38 38" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M8 18 19 8l11 10M11 16v12h6v-7h4v7h6V16"/>
-          <circle cx="19" cy="19" r="17" pathLength="100" transform="rotate(-90 19 19)"/>
         </svg>
       </button>
       <div class="hearts" role="img" aria-label="3 сердечка"></div>
@@ -91,6 +91,13 @@
     </div>
   </div>
 </main>
+<div id="pause" class="guide-backdrop" role="dialog" aria-modal="true" aria-labelledby="pause-title" hidden>
+  <div class="pause-card">
+    <h2 id="pause-title">Пауза</h2>
+    <button type="button" id="resume">Продовжити</button>
+    <button type="button" id="end-game" class="menu-button">Завершити гру</button>
+  </div>
+</div>
 <dialog id="bug-dialog" class="guide-dialog" aria-labelledby="bug-title"><form method="dialog"><div class="guide-header"><h2 id="bug-title">Мошки</h2><button>Закрити</button></div><div id="bug-guide" class="bug-guide"></div></form></dialog>
 <script>
 'use strict';
@@ -100,7 +107,9 @@ const annoyedVoiceRecording = 'AAAAGGZ0eXBtcDQyAAAAAGlzb21tcDQyAAAEMW1vb3YAAABsb
 const panel = document.querySelector('.panel');
 const hud = document.querySelector('.hud');
 const home = document.querySelector('#home');
-const homeRing = home.querySelector('circle');
+const pauseMenu = document.querySelector('#pause');
+const resumeButton = document.querySelector('#resume');
+const endButton = document.querySelector('#end-game');
 const button = document.querySelector('#start');
 const soundButton = document.querySelector('#sound');
 const bugDialog = document.querySelector('#bug-dialog');
@@ -406,6 +415,7 @@ function resize() {
     document.querySelector('#bug-guide').replaceChildren();
     renderBugGuide();
   }
+  if (state === 'paused') render();
 }
 
 function ellipse(cx, cy, rx, ry, color, angle = 0) {
@@ -694,28 +704,32 @@ function smooth(progress) {
   return fraction * fraction * (3 - 2 * fraction);
 }
 
-let homeHold = null;
-
-function beginHomeHold(input) {
-  if (state !== 'play' || homeHold) return;
-  homeHold = { input, started: performance.now() };
+function pauseGame() {
+  if (state !== 'play') return;
+  state = 'paused';
+  pauseMenu.hidden = false;
+  document.querySelector('main').inert = true;
+  resumeButton.focus();
+  syncVolume();
 }
 
-function cancelHomeHold() {
-  homeHold = null;
-  homeRing.style.strokeDashoffset = '';
-}
-
-function updateHomeHold(now) {
-  const progress = clamp((now - homeHold.started) / 1000, 0, 1);
-  homeRing.style.strokeDashoffset = 100 * (1 - progress);
-  if (progress < 1) return;
-  cancelHomeHold();
+function leavePause(endGame) {
+  if (state !== 'paused') return;
+  pauseMenu.hidden = true;
+  document.querySelector('main').inert = false;
+  last = null;
+  state = 'play';
+  syncVolume();
+  if (!endGame) {
+    home.focus();
+    return;
+  }
   bugs = [];
   sparks = [];
   impact = undefined;
   saveBest();
   showMenu();
+  button.focus();
 }
 
 function start() {
@@ -1044,7 +1058,6 @@ function play() {
     if (lives === 0) {
       state = 'ending';
       ending = 0;
-      cancelHomeHold();
       home.disabled = true;
       saveBest();
       return;
@@ -1351,11 +1364,14 @@ function render() {
 }
 
 function frame(now) {
+  if (state === 'paused') {
+    requestAnimationFrame(frame);
+    return;
+  }
   const elapsed = last === null ? 0 : (now - last) / 1000;
   const dt = Math.min(elapsed, .05);
   last = now;
   clock += dt;
-  if (homeHold) updateHomeHold(now);
   if (state === 'play' && !document.hidden) advancePlay(elapsed);
   else if (state === 'ending') finish(dt);
   updateMusic();
@@ -1405,48 +1421,42 @@ function setupBugGuide() {
   });
 }
 
-home.addEventListener('pointerdown', event => {
-  if (event.button !== 0 || homeHold) return;
-  home.setPointerCapture(event.pointerId);
-  beginHomeHold(event.pointerId);
+home.addEventListener('click', pauseGame);
+resumeButton.addEventListener('click', () => leavePause(false));
+endButton.addEventListener('click', () => leavePause(true));
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !event.repeat) {
+    if (state === 'play') pauseGame();
+    else if (state === 'paused') leavePause(false);
+  } else if (state === 'paused' && event.key === 'Tab') {
+    event.preventDefault();
+    (document.activeElement === resumeButton ? endButton : resumeButton).focus();
+  }
 });
-home.addEventListener('pointermove', event => {
-  if (homeHold?.input !== event.pointerId) return;
-  const rect = home.getBoundingClientRect();
-  if (event.clientX < rect.left || event.clientX > rect.right ||
-      event.clientY < rect.top || event.clientY > rect.bottom) cancelHomeHold();
-});
-for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-  home.addEventListener(type, event => {
-    if (homeHold?.input === event.pointerId) cancelHomeHold();
-  });
+
+function syncVolume() {
+  if (!audioOutput) return;
+  const audible = soundEnabled && !document.hidden && state !== 'paused';
+  const gain = audioOutput.gain;
+  const now = audio.currentTime;
+  const current = gain.value;
+  gain.cancelScheduledValues(now);
+  gain.setValueAtTime(current, now);
+  gain.linearRampToValueAtTime(audible ? .55 : 0, now + .05);
 }
-home.addEventListener('contextmenu', event => event.preventDefault());
-home.addEventListener('keydown', event => {
-  if (event.key !== ' ' && event.key !== 'Enter') return;
-  event.preventDefault();
-  if (!event.repeat) beginHomeHold(event.key);
-});
-home.addEventListener('keyup', event => {
-  if (homeHold?.input === event.key) cancelHomeHold();
-});
-home.addEventListener('blur', cancelHomeHold);
-window.addEventListener('blur', cancelHomeHold);
-window.addEventListener('resize', cancelHomeHold);
 
 soundButton.addEventListener('click', () => {
   soundEnabled = !soundEnabled;
   setSoundLabel();
   try { localStorage.setItem('ruska-sound', soundEnabled ? 'on' : 'off'); } catch {}
   if (soundEnabled) unlockSound();
-  if (audioOutput) audioOutput.gain.setTargetAtTime(soundEnabled ? .55 : .0001, audio.currentTime, .025);
+  syncVolume();
 });
 setSoundLabel();
 document.addEventListener('visibilitychange', () => {
-  cancelHomeHold();
   last = null;
   if (document.hidden) navigator.vibrate?.(0);
-  if (audioOutput) audioOutput.gain.setTargetAtTime(soundEnabled && !document.hidden ? .55 : .0001, audio.currentTime, .025);
+  syncVolume();
 });
 if (ctx && phoneDisplay && typeof ctx.ellipse === 'function') {
   button.addEventListener('click', start);
